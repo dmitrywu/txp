@@ -1,0 +1,20 @@
+# User data and local operating instructions
+/AGENTS.md
+/TASKS.md
+/config.txt
+/txp.ini
+/promts/
+/skins/
+/data/
+/logs/
+/backups/
+/.txp-update-*/
+
+# Build output and packages
+/dist/
+/src/dist/
+*.exe
+*.syso
+*.zip
+*.7z
+*.log

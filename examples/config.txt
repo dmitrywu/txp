@@ -1,0 +1,10 @@
+[trigger]: :example
+description: Example greeting
+key: 1
+replace: Hello from TXP!
+
+[trigger]: :signature
+description: Example signature
+key: 2
+replace: Best regards,
+Example Team
