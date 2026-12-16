@@ -30,15 +30,32 @@ func ParseLegacyReadOnly(path string) ([]Trigger, []byte, error) {
 // LegacyToCatalog projects legacy config.txt entries into an in-memory v1 Catalog (RenderLegacy)
 // without rewriting any files on disk.
 func LegacyToCatalog(legacyPath string) (*model.Catalog, []byte, error) {
+	catalog, raw, _, err := ReadLegacyLibrary(legacyPath, "")
+	return catalog, raw, err
+}
+
+// ReadLegacyLibrary projects TXT using a saved owner when present. Its boolean
+// reports whether the library ID is already recorded beside the JSON target.
+func ReadLegacyLibrary(legacyPath, catalogPath string) (*model.Catalog, []byte, bool, error) {
 	entries, raw, err := ParseLegacyReadOnly(legacyPath)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	abs, err := filepath.Abs(legacyPath)
-	if err != nil {
-		return nil, nil, err
+	var owner legacyOwner
+	if catalogPath != "" {
+		owner, err = readLegacyOwner(legacyPath, catalogPath)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, nil, false, err
+		}
 	}
-	libID := legacyProjectionID("library\x00" + strings.ToLower(filepath.Clean(abs)))
+	libID := owner.LibraryID
+	if libID == "" {
+		abs, err := filepath.Abs(legacyPath)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		libID = legacyProjectionID("library\x00" + strings.ToLower(filepath.Clean(abs)))
+	}
 	occurrences := make(map[string]int)
 
 	templates := make([]model.Template, 0, len(entries))
@@ -103,11 +120,10 @@ func LegacyToCatalog(legacyPath string) (*model.Catalog, []byte, error) {
 		SchemaVersion: model.SchemaVersion,
 		LibraryID:     libID,
 		Templates:     templates,
-	}, raw, nil
+	}, raw, owner.LibraryID != "", nil
 }
 
-// Legacy projection IDs are stable UUID-shaped identifiers. They are never
-// persisted as random UUIDs; migration assigns independent permanent IDs.
+// Legacy projection IDs are deterministic UUID-shaped identifiers.
 func legacyProjectionID(key string) string {
 	b := sha256.Sum256([]byte(key))
 	b[6] = (b[6] & 0x0f) | 0x40

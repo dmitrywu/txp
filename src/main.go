@@ -30,7 +30,7 @@ import (
 )
 
 const (
-	version       = "0.5.0"
+	version       = "0.6.0"
 	title         = "TXP"
 	uiWorkMessage = 0x8101
 )
@@ -62,6 +62,7 @@ Ctrl+F — поиск в списке. F2 — редактировать тек�
 
 func main() {
 	runtime.LockOSThread()
+	attachOutput()
 	cmd, err := app.ParseCLI(os.Args[1:], io.Discard)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err, "Справка: txp --help")
@@ -100,6 +101,9 @@ func run(cmd app.CLICommand) error {
 		_, err := os.Stat(path)
 		return err == nil
 	})
+	if paths.IsLegacyTXT && config.IsMigratedLegacyCatalog(paths.LegacyTXTPath, paths.CatalogPath) {
+		paths.IsLegacyTXT = false
+	}
 	activePath := paths.CatalogPath
 	if paths.IsLegacyTXT {
 		activePath = paths.LegacyTXTPath
@@ -125,7 +129,21 @@ func run(cmd app.CLICommand) error {
 	}
 	defer guard.Release()
 	replacer := winplat.WinFileReplacer{}
-	prefs, prefsErr := app.LoadPreferencesWithReplacer(paths.INIPath, replacer)
+	prefs, prefsHash, prefsExists, prefsErr := app.LoadPreferencesSnapshot(paths.INIPath, replacer)
+	savePreferences := func(next app.Preferences) error {
+		hash, err := app.WritePreferencesIfUnchanged(paths.INIPath, next, replacer, prefsHash, prefsExists)
+		if err != nil {
+			return err
+		}
+		prefsHash, prefsExists = hash, true
+		return nil
+	}
+	if _, _, canonical, err := winplat.ParseHotkey(prefs.Hotkey); err == nil {
+		prefs.Hotkey = canonical
+	} else {
+		prefs.Hotkey = app.DefaultPreferences().Hotkey
+		prefsErr = errors.Join(prefsErr, err)
+	}
 	if prefs.RunAsAdministrator && !windows.GetCurrentProcessToken().IsElevated() {
 		// Release the mutex before starting the elevated process.
 		guard.Release()
@@ -190,10 +208,16 @@ func run(cmd app.CLICommand) error {
 	}
 	rec := trigger.NewRecognizer(snapshot.Index)
 	rec.SetPaused(cmd.Paused || !prefs.AutoExpand)
+	stats := core.NewStatsTracker(paths.StatisticsPath, paths.BackupDir, snapshot.Catalog.LibraryID, prefs.Stats, replacer)
+	var panels *panelRuntime
 	refresh := func() {
 		if current := store.Current(); current != nil {
 			rec.SwapIndex(current.Index)
 			gui.SetPickerItems(pickerItems(current.Catalog))
+			stats.Rebind(store.StatsPath(), store.BackupDir(), current.Catalog.LibraryID)
+			if panels != nil {
+				panels.sync()
+			}
 		}
 	}
 	reload := func() error {
@@ -225,18 +249,20 @@ func run(cmd app.CLICommand) error {
 			gui.SetPickerStatus("Для вставки вызовите TXP из нужного поля. Копирование и редактор доступны.")
 		}
 	}
-	report := func(result insertproto.InsertReport, err error) {
+	report := func(library, id string, result insertproto.InsertReport, err error) {
+		if err == nil && result.Input == insertproto.InputDispatched {
+			if err := stats.RecordInsertDispatchedForLibrary(library, id, time.Now()); err != nil {
+				logger.Warn("statistics_write_failed")
+			}
+		}
 		logger.Info("insert", "input", string(result.Input), "clipboard", string(result.Clipboard), "reason", result.Reason)
 		if message := insertProblem(result, err); message != "" {
 			post(func() { reportProblem(message) })
 		}
 	}
-	insert := func(id string, submit bool) {
-		selected := target
-		target = insertproto.TargetContext{}
+	dispatchInsert := func(id string, selected insertproto.TargetContext, submit bool) {
 		if selected.WindowID == 0 {
-			gui.Show()
-			gui.SetPickerStatus("Вызовите TXP из поля, в которое нужно вставить текст.")
+			reportProblem("Вызовите TXP из поля, в которое нужно вставить текст.")
 			return
 		}
 		fresh, err := provider.CurrentContext()
@@ -248,6 +274,7 @@ func run(cmd app.CLICommand) error {
 			winplat.AllowSetForeground(selected.ProcessID)
 			winplat.BringWindowToForeground(selected.WindowID)
 		}
+		library := libraryID(store)
 		go func() {
 			deadline := time.Now().Add(220 * time.Millisecond)
 			for ctx.Err() == nil {
@@ -255,7 +282,7 @@ func run(cmd app.CLICommand) error {
 				if err == nil && current == selected {
 					if !provider.IsForegroundPasswordField() {
 						result, err := store.ExecuteTemplateInsert(ctx, executor, id, 0, selected, submit)
-						report(result, err)
+						report(library, id, result, err)
 						return
 					}
 					break
@@ -270,9 +297,23 @@ func run(cmd app.CLICommand) error {
 			})
 		}()
 	}
+	insert := func(id string, submit bool) {
+		selected := target
+		target = insertproto.TargetContext{}
+		if selected.WindowID == 0 {
+			gui.Show()
+		}
+		dispatchInsert(id, selected, submit)
+	}
 	copyTemplate := func(id string) {
+		library := libraryID(store)
 		go func() {
 			result, err := store.ExecuteTemplateCopy(ctx, executor, id, clip.ReadTextForVariable)
+			if err == nil && result.Outcome == insertproto.CopySucceeded {
+				if err := stats.RecordCopySucceededForLibrary(library, id, time.Now()); err != nil {
+					logger.Warn("statistics_write_failed")
+				}
+			}
 			post(func() {
 				switch {
 				case err != nil:
@@ -300,9 +341,78 @@ func run(cmd app.CLICommand) error {
 	hotkeys := winplat.NewHotKeyManager(owner)
 	hotkeyID, _, hotkeyErr := hotkeys.RegisterOrSwap("picker", prefs.Hotkey)
 	defer hotkeys.UnregisterAll()
+	panels = &panelRuntime{
+		hotkeys: hotkeys, store: store, provider: provider, refresh: refresh, insert: dispatchInsert,
+		keys: make(map[int]string), specs: make(map[string]string), failed: make(map[string]string),
+	}
+	panels.sync()
+	gui.ConfigurePanelIcons(store.ResolveSourcePath("."))
+	openSettings := func() {
+		view := prefs
+		view.Submit = gui.SubmitAfterPaste()
+		view.AutoStart = gui.IsAutoStartEnabled()
+		startupBefore := view.AutoStart
+		if err := gui.OpenSettingsWindow(view, func(draft app.Preferences) error {
+			explicitLibrary := ""
+			if cmd.ConfigArg != "" {
+				explicitLibrary = store.ActiveCatalogPath()
+			}
+			next, err := applySettingsDraft(prefs, draft, draft.AutoStart != startupBefore, savePreferences, exe, explicitLibrary, hotkeys)
+			if id, _, ok := hotkeys.Current("picker"); ok {
+				hotkeyID, hotkeyErr = id, nil
+			} else if err != nil {
+				hotkeyErr = err
+			}
+			if err != nil {
+				return err
+			}
+			if prefs.AutoExpand != next.AutoExpand {
+				rec.SetPaused(!next.AutoExpand)
+			}
+			prefs = next
+			startupBefore = next.AutoStart
+			gui.SetSubmitAfterPaste(prefs.Submit)
+			return nil
+		}); err != nil {
+			reportProblem("Не удалось открыть настройки: " + err.Error())
+		}
+	}
+	openManager := func() {
+		if err := showTemplateManager(store, paths, reload, refresh, func() {
+			target = insertproto.TargetContext{}
+			stats.Rebind(store.StatsPath(), store.BackupDir(), libraryID(store))
+		}); err != nil {
+			winplat.ShowErrorMessageBox(title, err.Error())
+		}
+	}
+	openUsage := func() {
+		err := gui.OpenUsageWindow(gui.UsageCommands{
+			Load:    func() ([]gui.UsageRow, error) { return usageRows(store, stats) },
+			Enabled: stats.IsEnabled,
+			SetEnabled: func(enabled bool) error {
+				next := prefs
+				next.Stats = enabled
+				if err := savePreferences(next); err != nil {
+					return err
+				}
+				prefs = next
+				stats.SetEnabled(enabled)
+				return nil
+			},
+			Reset: stats.Reset,
+		})
+		if err != nil {
+			reportProblem("Не удалось открыть статистику: " + err.Error())
+		}
+	}
 	gui.ConfigureTray(gui.TrayActions{
 		LibraryPath:     activePath,
 		Show:            showPicker,
+		Panels:          panels.openManager,
+		BeforeMenu:      panels.beforeMenu,
+		Settings:        openSettings,
+		Manager:         openManager,
+		Statistics:      openUsage,
 		InsertTemplate:  insert,
 		CopyTemplate:    copyTemplate,
 		OnEditTemplate:  editTemplate,
@@ -311,7 +421,7 @@ func run(cmd app.CLICommand) error {
 			next := prefs
 			next.AutoExpand = rec.IsPaused()
 			rec.SetPaused(!next.AutoExpand)
-			if err := app.SavePreferences(paths.INIPath, next, replacer); err != nil {
+			if err := savePreferences(next); err != nil {
 				reportProblem("Режим изменён на этот сеанс. Настройки не сохранены: " + err.Error())
 				return
 			}
@@ -321,7 +431,7 @@ func run(cmd app.CLICommand) error {
 		ToggleAdmin: func() {
 			next := prefs
 			next.RunAsAdministrator = !next.RunAsAdministrator
-			if err := app.SavePreferences(paths.INIPath, next, replacer); err != nil {
+			if err := savePreferences(next); err != nil {
 				reportProblem("Настройки запуска не сохранены: " + err.Error())
 				return
 			}
@@ -338,7 +448,10 @@ func run(cmd app.CLICommand) error {
 			rec.Reset()
 			provider.BumpNavGen()
 			target = insertproto.TargetContext{}
+			panels.trayTarget = insertproto.TargetContext{}
+			panels.keyboardTarget = insertproto.TargetContext{}
 			gui.Hide()
+			gui.HideActivePanel()
 		},
 		Reload: func() {
 			if err := reload(); err != nil {
@@ -351,10 +464,12 @@ func run(cmd app.CLICommand) error {
 			if id == hotkeyID {
 				rec.Reset()
 				showPicker()
+				return
 			}
+			panels.onKey(id)
 		},
 		Exit: func() {
-			if gui.CanCloseTextEditor() {
+			if gui.CanCloseTextEditor() && gui.CanClosePanelManager() && gui.CanCloseSettingsWindow() && gui.CanCloseTemplateManager() {
 				postQuitMessage.Call(0)
 			}
 		},
@@ -373,8 +488,10 @@ func run(cmd app.CLICommand) error {
 				return control && !alt
 			case "Ctrl+Alt+Space":
 				return control && alt
-			default:
+			case "Alt+Space":
 				return alt && !control
+			default:
+				return false
 			}
 		},
 		AllowExpand: func(foreground uintptr) bool {
@@ -391,9 +508,10 @@ func run(cmd app.CLICommand) error {
 				return
 			}
 			submit := gui.SubmitAfterPaste()
+			library := libraryID(store)
 			go func() {
 				result, err := store.ExecuteTemplateInsert(ctx, executor, match.TemplateID, match.Backspaces, fresh, submit)
-				report(result, err)
+				report(library, match.TemplateID, result, err)
 			}()
 		},
 	})
@@ -428,7 +546,10 @@ func run(cmd app.CLICommand) error {
 			continue
 		}
 		if gui.HandleEditorMessage(msg.Hwnd, msg.Message, msg.WParam, msg.LParam) ||
-			gui.HandlePickerMessage(msg.Hwnd, msg.Message, msg.WParam, msg.LParam) {
+			gui.HandlePickerMessage(msg.Hwnd, msg.Message, msg.WParam, msg.LParam) ||
+			gui.HandlePanelMessage(msg.Hwnd, msg.Message, msg.WParam, msg.LParam) ||
+			gui.HandleSettingsMessage(msg.Hwnd, msg.Message, msg.WParam, msg.LParam) ||
+			gui.HandleManagerMessage(msg.Hwnd, msg.Message, msg.WParam, msg.LParam) {
 			continue
 		}
 		translateMessage.Call(uintptr(unsafe.Pointer(&msg)))

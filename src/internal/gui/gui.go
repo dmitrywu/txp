@@ -104,17 +104,18 @@ const (
 	MF_SEPARATOR    = 0x00000800
 	IDI_APPLICATION = 32512
 
-	menuExit      = 1
-	menuAutoStart = 2
-	menuTemplates = 3
-	menuSettings  = 4
-	menuShow      = 5
-	menuManager   = 6
-	menuPanels    = 7
-	menuPause     = 8
-	menuReload    = 9
-	menuAdmin     = 10
-	menuHelp      = 11
+	menuExit       = 1
+	menuAutoStart  = 2
+	menuTemplates  = 3
+	menuSettings   = 4
+	menuShow       = 5
+	menuManager    = 6
+	menuPanels     = 7
+	menuStatistics = 12
+	menuPause      = 8
+	menuReload     = 9
+	menuAdmin      = 10
+	menuHelp       = 11
 
 	HKEY_CURRENT_USER       = 0x80000001
 	KEY_QUERY_VALUE         = 0x0001
@@ -172,18 +173,19 @@ var (
 )
 
 type TrayActions struct {
-	Show, Edit, Manager, Panels, Settings, Reload, Exit func()
-	Insert                                              func(config.Trigger)
-	TogglePause                                         func()
-	IsPaused                                            func() bool
-	OnSessionLock                                       func()
-	OnHotKey                                            func(id int)
-	LibraryPath                                         string
-	InsertTemplate                                      func(id string, submit bool)
-	OnEditTemplate, CopyTemplate                        func(id string)
-	PreviewTemplate                                     func(id string) (string, error)
-	ToggleAdmin, Help                                   func()
-	IsAdminStartup                                      func() bool
+	Show, Edit, Manager, Panels, Settings, Statistics, Reload, Exit func()
+	Insert                                                          func(config.Trigger)
+	TogglePause                                                     func()
+	IsPaused                                                        func() bool
+	BeforeMenu                                                      func()
+	OnSessionLock                                                   func()
+	OnHotKey                                                        func(id int)
+	LibraryPath                                                     string
+	InsertTemplate                                                  func(id string, submit bool)
+	OnEditTemplate, CopyTemplate                                    func(id string)
+	PreviewTemplate                                                 func(id string) (string, error)
+	ToggleAdmin, Help                                               func()
+	IsAdminStartup                                                  func() bool
 }
 
 func ConfigureTray(actions TrayActions) {
@@ -789,16 +791,25 @@ func WndProc(hwnd syscall.Handle, msg uintptr, wParam uintptr, lParam uintptr) u
 			}
 			return 0
 		} else if lParam == WM_RBUTTONUP {
+			if trayActions.BeforeMenu != nil {
+				trayActions.BeforeMenu()
+			}
 			hMenu, _, _ := procCreatePopupMenu.Call()
 			if hMenu != 0 {
 				defer procDestroyMenu.Call(hMenu)
 
 				addTrayMenuItem(hMenu, menuShow, "Показать шаблоны")
+				if trayActions.Panels != nil {
+					addTrayMenuItem(hMenu, menuPanels, "Панели")
+				}
+				if trayActions.Settings != nil {
+					addTrayMenuItem(hMenu, menuSettings, "Настройки")
+				}
 				if trayActions.Manager != nil {
 					addTrayMenuItem(hMenu, menuManager, "Менеджер шаблонов")
 				}
-				if trayActions.Panels != nil {
-					addTrayMenuItem(hMenu, menuPanels, "Панели")
+				if trayActions.Statistics != nil {
+					addTrayMenuItem(hMenu, menuStatistics, "Статистика")
 				}
 				if trayActions.Edit != nil {
 					addTrayMenuItem(hMenu, menuTemplates, "Редактор шаблонов")
@@ -809,12 +820,11 @@ func WndProc(hwnd syscall.Handle, msg uintptr, wParam uintptr, lParam uintptr) u
 				if trayActions.Reload != nil {
 					addTrayMenuItem(hMenu, menuReload, "Перезагрузить каталог")
 				}
-				addTrayToggle(hMenu, menuAutoStart, "Запускать вместе с Windows", IsAutoStartEnabled())
-				if trayActions.ToggleAdmin != nil {
-					addTrayToggle(hMenu, menuAdmin, "Запускать от имени администратора", trayActions.IsAdminStartup != nil && trayActions.IsAdminStartup())
-				}
-				if trayActions.Settings != nil {
-					addTrayMenuItem(hMenu, menuSettings, "Настройки")
+				if trayActions.Settings == nil {
+					addTrayToggle(hMenu, menuAutoStart, "Запускать вместе с Windows", IsAutoStartEnabled())
+					if trayActions.ToggleAdmin != nil {
+						addTrayToggle(hMenu, menuAdmin, "Запускать от имени администратора", trayActions.IsAdminStartup != nil && trayActions.IsAdminStartup())
+					}
 				}
 				if trayActions.Help != nil {
 					addTrayMenuItem(hMenu, menuHelp, "Справка")
@@ -863,6 +873,8 @@ func WndProc(hwnd syscall.Handle, msg uintptr, wParam uintptr, lParam uintptr) u
 					}
 				case menuSettings:
 					trayActions.Settings()
+				case menuStatistics:
+					trayActions.Statistics()
 				case menuAutoStart:
 					ToggleAutoStart()
 				case menuAdmin:

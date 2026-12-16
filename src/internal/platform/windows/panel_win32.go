@@ -59,37 +59,50 @@ type monitorInfoExW struct {
 	SzDevice  [32]uint16
 }
 
+var (
+	monitorWorkMutex    sync.Mutex
+	monitorWorkResults  []core.MonitorRect
+	monitorWorkCallback = windows.NewCallback(collectMonitorWorkArea)
+)
+
 // MonitorWorkAreas returns logical DIP work areas for all connected displays.
 func MonitorWorkAreas() []core.MonitorRect {
-	var out []core.MonitorRect
-	cb := windows.NewCallback(func(hMon, hdc, lprc, dwData uintptr) uintptr {
-		var mi monitorInfoExW
-		mi.CbSize = uint32(unsafe.Sizeof(mi))
-		if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
-			var dx, dy uint32
-			if procGetDpiForMonitor.Find() == nil {
-				_, _, _ = procGetDpiForMonitor.Call(hMon, 0, uintptr(unsafe.Pointer(&dx)), uintptr(unsafe.Pointer(&dy)))
-			}
-			if dx == 0 {
-				dx = 96
-			}
-			scale := float64(dx) / 96.0
-			name := syscall.UTF16ToString(mi.SzDevice[:])
-			if name == "" {
-				name = fmt.Sprintf("mon-%d", len(out))
-			}
-			out = append(out, core.MonitorRect{
-				ID:     name,
-				Left:   float64(mi.RcWork.Left) / scale,
-				Top:    float64(mi.RcWork.Top) / scale,
-				Right:  float64(mi.RcWork.Right) / scale,
-				Bottom: float64(mi.RcWork.Bottom) / scale,
-			})
-		}
-		return 1
-	})
-	_, _, _ = procEnumMonitors.Call(0, 0, cb, 0)
+	// EnumDisplayMonitors invokes its callback synchronously. Serialize only
+	// the result collection so every call can reuse the same callback slot.
+	monitorWorkMutex.Lock()
+	defer monitorWorkMutex.Unlock()
+	procEnumMonitors.Call(0, 0, monitorWorkCallback, 0)
+	out := monitorWorkResults
+	monitorWorkResults = nil
 	return out
+}
+
+func collectMonitorWorkArea(hMon, _, _, _ uintptr) uintptr {
+	var mi monitorInfoExW
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r == 0 {
+		return 1
+	}
+	var dx, dy uint32
+	if procGetDpiForMonitor.Find() == nil {
+		procGetDpiForMonitor.Call(hMon, 0, uintptr(unsafe.Pointer(&dx)), uintptr(unsafe.Pointer(&dy)))
+	}
+	if dx == 0 {
+		dx = 96
+	}
+	scale := float64(dx) / 96.0
+	name := syscall.UTF16ToString(mi.SzDevice[:])
+	if name == "" {
+		name = fmt.Sprintf("mon-%d", len(monitorWorkResults))
+	}
+	monitorWorkResults = append(monitorWorkResults, core.MonitorRect{
+		ID:     name,
+		Left:   float64(mi.RcWork.Left) / scale,
+		Top:    float64(mi.RcWork.Top) / scale,
+		Right:  float64(mi.RcWork.Right) / scale,
+		Bottom: float64(mi.RcWork.Bottom) / scale,
+	})
+	return 1
 }
 
 type panelSubclassState struct {

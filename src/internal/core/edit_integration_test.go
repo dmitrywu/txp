@@ -428,11 +428,13 @@ func TestStatsLoadSnapshotDoesNotRaceWithWorkerUpdates(t *testing.T) {
 func TestInitialLegacyReadFailureKeepsRecoveryTarget(t *testing.T) {
 	dir := t.TempDir()
 	legacyPath := filepath.Join(dir, "custom-library.txt")
-	store := NewStore(filepath.Join(dir, "data", "catalog.json"), filepath.Join(dir, "data", "panels.json"), dir, "", nil)
+	panelsPath := filepath.Join(dir, "data", "panels.json")
+	store := NewStore(filepath.Join(dir, "data", "catalog.json"), panelsPath, dir, "", nil)
 	if _, err := store.LoadLegacyCompatibility(legacyPath); !os.IsNotExist(err) {
 		t.Fatalf("expected first missing TXT read to fail: %v", err)
 	}
-	if !store.IsLegacy() || store.ActiveCatalogPath() != legacyPath || !reflect.DeepEqual(store.WatchPaths(), []string{legacyPath}) {
+	watchPaths := []string{legacyPath, panelsPath, config.LegacyOwnerPath(filepath.Join(dir, "data", "catalog.json"))}
+	if !store.IsLegacy() || store.ActiveCatalogPath() != legacyPath || !reflect.DeepEqual(store.WatchPaths(), watchPaths) {
 		t.Fatalf("diagnostic recovery points at a different library: %v", store.WatchPaths())
 	}
 	if err := os.WriteFile(legacyPath, []byte("[trigger]: :restored\nreplace: recovered\n"), 0600); err != nil {

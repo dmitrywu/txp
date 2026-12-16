@@ -141,8 +141,8 @@ func TestMigrate_RevisionConflictAndSyntheticInlineAndPaths(t *testing.T) {
 	if plan.Catalog.Templates[1].Source.Kind != model.SourceFile || *plan.Catalog.Templates[1].Source.Path != extPrompt {
 		t.Fatalf("external source path outside ExeDir should resolve cleanly to absolute path: %+v", plan.Catalog.Templates[1].Source)
 	}
-	if filepath.Dir(plan.TargetCatalog) != altDir {
-		t.Fatalf("alternative TXT should propose sibling catalog.json, got %s", plan.TargetCatalog)
+	if want := LegacyCatalogPath(cfgPath, exeDir); plan.TargetCatalog != want {
+		t.Fatalf("alternative TXT migration target = %q, want %q", plan.TargetCatalog, want)
 	}
 
 	// External edit between PrepareMigration and CommitMigration must abort publish!

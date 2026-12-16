@@ -26,7 +26,7 @@ type MigrationOptions struct {
 	ExeDir          string
 	LegacyINIPath   string // Optional
 	LegacyEXEPath   string // Optional
-	TargetCatalog   string // Optional override; default ExeDir/data/catalog.json or sibling catalog.json
+	TargetCatalog   string // Optional override; defaults to the legacy library's own data directory.
 	BackupDir       string // Optional; default beside TargetCatalog/backups/pre-migration-<ts>
 	PreparedPath    string // Optional path to store/resume prepared ID mappings
 	AllowOverwrite  bool
@@ -106,15 +106,9 @@ func PrepareMigration(opts MigrationOptions) (*MigrationPlan, error) {
 		return nil, err
 	}
 
-	legacyDir := filepath.Dir(legacyPath)
 	targetCat := opts.TargetCatalog
 	if targetCat == "" {
-		defaultCfg := filepath.Clean(filepath.Join(opts.ExeDir, "config.txt"))
-		if strings.EqualFold(filepath.Clean(legacyPath), defaultCfg) {
-			targetCat = filepath.Join(opts.ExeDir, "data", "catalog.json")
-		} else {
-			targetCat = filepath.Join(legacyDir, "catalog.json")
-		}
+		targetCat = LegacyCatalogPath(legacyPath, opts.ExeDir)
 	}
 	backupDir := opts.BackupDir
 	if backupDir == "" {

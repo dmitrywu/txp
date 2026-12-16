@@ -158,15 +158,17 @@ func (st *StatsTracker) increment(expectedLibraryID string, checkLibrary bool, t
 		at = time.Now()
 	}
 	ts := at.UTC().Format(time.RFC3339)
+	next := *st.file
+	next.Entries = append([]model.StatsEntry(nil), st.file.Entries...)
 	found := false
-	for i := range st.file.Entries {
-		if st.file.Entries[i].TemplateID == templateID {
+	for i := range next.Entries {
+		if next.Entries[i].TemplateID == templateID {
 			if isInsert {
-				st.file.Entries[i].DispatchedInsertions++
+				next.Entries[i].DispatchedInsertions++
 			} else {
-				st.file.Entries[i].CopyCount++
+				next.Entries[i].CopyCount++
 			}
-			st.file.Entries[i].LastUsedAt = &ts
+			next.Entries[i].LastUsedAt = &ts
 			found = true
 			break
 		}
@@ -178,29 +180,48 @@ func (st *StatsTracker) increment(expectedLibraryID string, checkLibrary bool, t
 		} else {
 			entry.CopyCount = 1
 		}
-		st.file.Entries = append(st.file.Entries, entry)
+		next.Entries = append(next.Entries, entry)
 	}
-	return st.saveLocked()
+	err := st.saveLocked(&next, st.lastSHA256, st.lastSHA256 != "")
+	if err != nil {
+		st.loaded = false
+	}
+	return err
 }
 
 // Reset clears statistics entries explicitly (including recovering a corrupt file only on explicit user reset).
 func (st *StatsTracker) Reset() error {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.corrupt = false
-	st.loaded = true
-	st.file = &model.StatisticsFile{
+	raw, err := os.ReadFile(st.path)
+	exists := !os.IsNotExist(err)
+	if err != nil && exists {
+		return err
+	}
+	var hash string
+	if exists {
+		var owner struct {
+			LibraryID string
+		}
+		var header map[string]json.RawMessage
+		if json.Unmarshal(raw, &header) == nil {
+			_ = json.Unmarshal(header["library_id"], &owner.LibraryID)
+		}
+		if owner.LibraryID != "" && owner.LibraryID != st.libraryID {
+			return ErrStatsLibraryChanged
+		}
+		hash = config.SHA256Hex(raw)
+	}
+	next := &model.StatisticsFile{
 		SchemaVersion: model.SchemaVersion,
 		LibraryID:     st.libraryID,
 		Entries:       []model.StatsEntry{},
 	}
-	curHash, _, _ := config.FileSHA256(st.path)
-	st.lastSHA256 = curHash
-	return st.saveLocked()
+	return st.saveLocked(next, hash, exists)
 }
 
-func (st *StatsTracker) saveLocked() error {
-	data, err := json.MarshalIndent(st.file, "", "  ")
+func (st *StatsTracker) saveLocked(next *model.StatisticsFile, expected string, existed bool) error {
+	data, err := json.MarshalIndent(next, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -211,15 +232,18 @@ func (st *StatsTracker) saveLocked() error {
 	res := config.SafeSave(config.SafeSaveOptions{
 		TargetPath:     st.path,
 		Data:           data,
-		ExpectedSHA256: st.lastSHA256,
-		ExpectedAbsent: st.lastSHA256 == "",
-		AllowCreateNew: st.lastSHA256 == "",
+		ExpectedSHA256: expected,
+		ExpectedAbsent: !existed,
+		AllowCreateNew: !existed,
 		BackupDir:      st.backupDir,
 		Replacer:       st.replacer,
 	})
 	if res.Outcome != config.SaveVerified {
 		return res.Err
 	}
+	st.file = next
+	st.loaded = true
+	st.corrupt = false
 	st.lastSHA256 = res.NewSHA256
 	return nil
 }

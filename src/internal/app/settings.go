@@ -53,13 +53,20 @@ func LoadPreferences(path string) (Preferences, error) {
 }
 
 func LoadPreferencesWithReplacer(path string, replacer config.FileReplacer) (Preferences, error) {
+	p, _, _, err := LoadPreferencesSnapshot(path, replacer)
+	return p, err
+}
+
+// LoadPreferencesSnapshot returns the hash of the exact bytes parsed as preferences.
+func LoadPreferencesSnapshot(path string, replacer config.FileReplacer) (Preferences, string, bool, error) {
 	p := DefaultPreferences()
 	raw, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return p, SavePreferences(path, p, replacer)
+		hash, saveErr := WritePreferencesIfUnchanged(path, p, replacer, "", false)
+		return p, hash, saveErr == nil, saveErr
 	}
 	if err != nil {
-		return p, err
+		return p, "", false, err
 	}
 	sections := readINI(string(raw))
 	gen, appSec := sections["general"], sections["appearance"]
@@ -75,9 +82,8 @@ func LoadPreferencesWithReplacer(path string, replacer config.FileReplacer) (Pre
 			*dst = v
 		}
 	}
-	switch gen["hotkey"] {
-	case "Alt+Space", "Ctrl+Space", "Ctrl+Alt+Space":
-		p.Hotkey = gen["hotkey"]
+	if hotkey := strings.TrimSpace(gen["hotkey"]); hotkey != "" {
+		p.Hotkey = hotkey
 	}
 	if appSec["theme"] == "light" {
 		p.Theme = "light"
@@ -92,10 +98,23 @@ func LoadPreferencesWithReplacer(path string, replacer config.FileReplacer) (Pre
 		dst.Width, _ = strconv.Atoi(v["width"])
 		dst.Height, _ = strconv.Atoi(v["height"])
 	}
-	return p, nil
+	return p, config.SHA256Hex(raw), true, nil
 }
 
 func SavePreferences(path string, p Preferences, replacer config.FileReplacer) error {
+	hash, exists, err := config.FileSHA256(path)
+	if err != nil {
+		return err
+	}
+	return SavePreferencesIfUnchanged(path, p, replacer, hash, exists)
+}
+
+func SavePreferencesIfUnchanged(path string, p Preferences, replacer config.FileReplacer, expHash string, exists bool) error {
+	_, err := WritePreferencesIfUnchanged(path, p, replacer, expHash, exists)
+	return err
+}
+
+func WritePreferencesIfUnchanged(path string, p Preferences, replacer config.FileReplacer, expHash string, exists bool) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "[General]\nhotkey = %s\nauto_expand = %t\nsubmit_after_paste = %t\nstart_with_windows = %t\nrun_as_administrator = %t\nclose_to_tray = %t\nstatistics_enabled = %t\n\n[Appearance]\ntheme = %s\ncolor_profile = %s\n",
 		p.Hotkey, p.AutoExpand, p.Submit, p.AutoStart, p.RunAsAdministrator, p.CloseToTray, p.Stats, p.Theme, p.Profile)
@@ -107,10 +126,7 @@ func SavePreferences(path string, p Preferences, replacer config.FileReplacer) e
 			fmt.Fprintf(&b, "\n[%s]\nx = %d\ny = %d\nwidth = %d\nheight = %d\n", w.name, w.pos.X, w.pos.Y, w.pos.Width, w.pos.Height)
 		}
 	}
-	expHash, exists, err := config.FileSHA256(path)
-	if err != nil {
-		return err
-	}
+
 	res := config.SafeSave(config.SafeSaveOptions{
 		TargetPath:     path,
 		Data:           []byte(b.String()),
@@ -120,9 +136,12 @@ func SavePreferences(path string, p Preferences, replacer config.FileReplacer) e
 		Replacer:       replacer,
 	})
 	if res.Outcome != config.SaveVerified {
-		return res.Err
+		if res.Err != nil {
+			return "", res.Err
+		}
+		return "", fmt.Errorf("preferences: %s", res.Outcome)
 	}
-	return nil
+	return res.NewSHA256, nil
 }
 
 func NewRuntimeSettings(saved Preferences, pausedByCLI bool) *RuntimeSettings {

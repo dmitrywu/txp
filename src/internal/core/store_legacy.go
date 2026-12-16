@@ -11,7 +11,7 @@ import (
 	"txp/internal/model"
 )
 
-// LoadLegacyCompatibility explicitly activates a read-only legacy projection.
+// LoadLegacyCompatibility activates the legacy projection and its panel sidecar.
 func (s *Store) LoadLegacyCompatibility(legacyTXTPath string) (*RuntimeSnapshot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -24,23 +24,42 @@ func (s *Store) LoadLegacyCompatibility(legacyTXTPath string) (*RuntimeSnapshot,
 }
 
 func (s *Store) loadLegacyLocked(path string) (*RuntimeSnapshot, error) {
-	cat, raw, err := config.LegacyToCatalog(path)
+	cat, raw, hasOwner, err := config.ReadLegacyLibrary(path, s.catalogPath)
 	if err != nil {
 		return nil, err
 	}
-	hash := config.SHA256Hex(raw)
+	pf, panHash, dangling, err := readPanelsFile(s.panelsPath, cat)
+	if err != nil {
+		return nil, err
+	}
 	cur := s.current.Load()
-	if cur != nil && s.activeLegacy && s.legacyPath == path && cur.CatalogSHA256 == hash {
-		return cur, nil
+	sameLegacy := cur != nil && s.activeLegacy && s.legacyPath == path
+	if sameLegacy && cur.Catalog.LibraryID != cat.LibraryID {
+		return nil, ErrEditConflict
 	}
-	if cur != nil && s.activeLegacy && s.legacyPath == path && reflect.DeepEqual(cur.Catalog, cat) {
-		refreshed := *cur
-		refreshed.CatalogSHA256 = hash
-		refreshed.LoadedAt = time.Now()
-		s.current.Store(&refreshed)
-		return &refreshed, nil
+	if !hasOwner && s.catalogPath != "" {
+		if errs := model.ValidateCatalog(cat); len(errs) != 0 {
+			return nil, errs[0]
+		}
+		if err := config.SaveLegacyOwner(path, s.catalogPath, cat.LibraryID, s.replacer); err != nil {
+			return nil, err
+		}
 	}
-	snap, err := s.publishCandidateLocked(0, cat, hash, nil, "", nil)
+	hash := config.SHA256Hex(raw)
+	if sameLegacy {
+		if cur.CatalogSHA256 == hash && cur.PanelsSHA256 == panHash {
+			return cur, nil
+		}
+		if reflect.DeepEqual(cur.Catalog, cat) && reflect.DeepEqual(cur.Panels, pf) {
+			refreshed := *cur
+			refreshed.CatalogSHA256 = hash
+			refreshed.PanelsSHA256 = panHash
+			refreshed.LoadedAt = time.Now()
+			s.current.Store(&refreshed)
+			return &refreshed, nil
+		}
+	}
+	snap, err := s.publishCandidateLocked(0, cat, hash, pf, panHash, dangling)
 	if err == nil {
 		s.activeLegacy = true
 		s.initialized = true
@@ -110,6 +129,10 @@ func (s *Store) IsLegacy() bool {
 func (s *Store) ActiveCatalogPath() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.activeCatalogPathLocked()
+}
+
+func (s *Store) activeCatalogPathLocked() string {
 	if s.activeLegacy {
 		return s.legacyPath
 	}
@@ -145,11 +168,10 @@ func (s *Store) WatchPaths() []string {
 			paths = append(paths, path)
 		}
 	}
-	if s.activeLegacy {
-		add(s.legacyPath)
-	} else {
-		add(s.catalogPath)
-		add(s.panelsPath)
+	add(s.activeCatalogPathLocked())
+	add(s.panelsPath)
+	if s.activeLegacy && s.catalogPath != "" {
+		add(config.LegacyOwnerPath(s.catalogPath))
 	}
 	if cur := s.current.Load(); cur != nil && cur.Catalog != nil {
 		for _, t := range cur.Catalog.Templates {

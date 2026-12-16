@@ -39,11 +39,21 @@ func TestResolvePaths_PortableAndAltCatalog(t *testing.T) {
 		t.Fatalf("unexpected default legacy resolution: %+v", p1)
 	}
 
-	// Relative old TXT CLI arg resolves against StartupCWD, not ExeDir, and pairs with sibling catalog.json.
-	p2 := ResolvePaths(exeDir, cwdDir, filepath.Join("sub", "my.txt"), nil)
-	if !p2.IsLegacyTXT || p2.LegacyTXTPath != filepath.Join(cwdDir, "sub", "my.txt") ||
-		p2.CatalogPath != filepath.Join(cwdDir, "sub", "catalog.json") {
+	// Each resolved TXT has its own data directory, including names with spaces and Unicode.
+	txtArg := filepath.Join("sub", "Мои шаблоны.txt")
+	p2 := ResolvePaths(exeDir, cwdDir, txtArg, nil)
+	if !p2.IsLegacyTXT || p2.LegacyTXTPath != filepath.Join(cwdDir, txtArg) ||
+		p2.CatalogPath != config.LegacyCatalogPath(p2.LegacyTXTPath, exeDir) {
 		t.Fatalf("unexpected relative TXT resolution: %+v", p2)
+	}
+	other := ResolvePaths(exeDir, cwdDir, filepath.Join("sub", "Другие шаблоны.txt"), nil)
+	if p2.CatalogPath == other.CatalogPath || p2.PanelsPath == other.PanelsPath ||
+		p2.StatisticsPath == other.StatisticsPath || p2.LockPath == other.LockPath || p2.BackupDir == other.BackupDir {
+		t.Fatalf("distinct TXT libraries share sidecars: %+v and %+v", p2, other)
+	}
+	upper := ResolvePaths(exeDir, cwdDir, filepath.Join("sub", "МОИ ШАБЛОНЫ.TXT"), nil)
+	if p2.CatalogPath != upper.CatalogPath {
+		t.Fatalf("case variations of one Windows filename split its sidecar: %+v and %+v", p2, upper)
 	}
 
 	// Explicit JSON keeps INI in ExeDir while lock/panels/stats/backups stay next to selected JSON.

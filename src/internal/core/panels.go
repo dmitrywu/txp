@@ -113,13 +113,24 @@ func (s *Store) ensurePanelsLocked(cur *RuntimeSnapshot) (*model.PanelsFile, str
 }
 
 func (s *Store) savePanelsLocked(cur *RuntimeSnapshot, pf *model.PanelsFile, expectedHash string) config.SaveResult {
-	if s.activeLegacy {
-		return saveFailure(errors.New("panels require JSON migration"))
+	catalogPath := s.activeCatalogPathLocked()
+	checkCatalog := func() error {
+		hash, exists, err := config.FileSHA256(catalogPath)
+		if err != nil {
+			return err
+		}
+		if !exists || hash != cur.CatalogSHA256 {
+			return ErrEditConflict
+		}
+		if s.activeLegacy && s.catalogPath != "" {
+			if err := config.VerifyLegacyOwner(catalogPath, s.catalogPath, cur.Catalog.LibraryID); err != nil {
+				return fmt.Errorf("%w: %w", ErrEditConflict, err)
+			}
+		}
+		return nil
 	}
-	if hash, exists, err := config.FileSHA256(s.catalogPath); err != nil {
+	if err := checkCatalog(); err != nil {
 		return saveFailure(err)
-	} else if !exists || hash != cur.CatalogSHA256 {
-		return saveFailure(ErrEditConflict)
 	}
 	errs, dangling := model.ValidatePanels(pf, cur.Catalog)
 	if len(errs) > 0 {
@@ -144,7 +155,11 @@ func (s *Store) savePanelsLocked(cur *RuntimeSnapshot, pf *model.PanelsFile, exp
 		}
 		return config.SaveResult{Outcome: config.SaveVerified, NewSHA256: hash}
 	}
-	result := config.SafeSave(config.SafeSaveOptions{TargetPath: s.panelsPath, Data: data, ExpectedSHA256: expectedHash, ExpectedAbsent: expectedHash == "", AllowCreateNew: expectedHash == "", BackupDir: s.backupDir, Replacer: s.replacer})
+	result := config.SafeSave(config.SafeSaveOptions{
+		TargetPath: s.panelsPath, Data: data,
+		ExpectedSHA256: expectedHash, ExpectedAbsent: expectedHash == "", AllowCreateNew: expectedHash == "",
+		BackupDir: s.backupDir, Replacer: s.replacer, PreReplaceHook: checkCatalog,
+	})
 	if result.Outcome != config.SaveVerified {
 		return result
 	}
@@ -298,6 +313,13 @@ func (s *Store) DeletePanel(panelID string) config.SaveResult {
 	return s.savePanelsLocked(cur, pf, expHash)
 }
 
+func (s *Store) panelMutationBaseLocked() (*RuntimeSnapshot, error) {
+	if s.current.Load() == nil {
+		return nil, errors.New("no loaded catalog")
+	}
+	return s.reloadCurrentLocked()
+}
+
 // UpdatePanelIfUnchanged refuses to overwrite a form whose original panel has
 // changed. Changes to other panels are loaded and preserved.
 func (s *Store) UpdatePanelIfUnchanged(base, updated model.Panel) config.SaveResult {
@@ -306,7 +328,7 @@ func (s *Store) UpdatePanelIfUnchanged(base, updated model.Panel) config.SaveRes
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cur, err := s.catalogMutationBaseLocked()
+	cur, err := s.panelMutationBaseLocked()
 	if err != nil {
 		return saveFailure(err)
 	}
@@ -331,7 +353,7 @@ func (s *Store) UpdatePanelIfUnchanged(base, updated model.Panel) config.SaveRes
 func (s *Store) SetPanelCellIfUnchanged(panelID string, row, col int, base, cell model.Cell) config.SaveResult {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	cur, err := s.catalogMutationBaseLocked()
+	cur, err := s.panelMutationBaseLocked()
 	if err != nil {
 		return saveFailure(err)
 	}
@@ -406,14 +428,26 @@ func clonePanels(pf *model.PanelsFile) *model.PanelsFile {
 
 // LoadPanelsIfPresent loads panels.json if present without creating a file when missing.
 func LoadPanelsIfPresent(panelsPath string, cat *model.Catalog) (*model.PanelsFile, []string, error) {
+	pf, _, dangling, err := readPanelsFile(panelsPath, cat)
+	return pf, dangling, err
+}
+
+func readPanelsFile(panelsPath string, cat *model.Catalog) (*model.PanelsFile, string, []string, error) {
+	if panelsPath == "" {
+		return nil, "", nil, nil
+	}
 	raw, err := os.ReadFile(panelsPath)
 	if os.IsNotExist(err) {
-		return nil, nil, nil
+		return nil, "", nil, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
 	}
-	return config.ParsePanelsJSON(raw, cat)
+	pf, dangling, err := config.ParsePanelsJSON(raw, cat)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	return pf, config.SHA256Hex(raw), dangling, nil
 }
 
 // EnsurePanelsDir ensures parent directory exists for panels.json when saving.

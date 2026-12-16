@@ -7,6 +7,8 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+
+	"txp/internal/config"
 )
 
 var ErrIncompatibleFlags = errors.New("несовместимые параметры командной строки")
@@ -141,11 +143,7 @@ func ResolvePaths(exeDir, startupCWD, configArg string, catalogExists func(strin
 		} else {
 			p.IsLegacyTXT = true
 			p.LegacyTXTPath = resolved
-			if strings.EqualFold(resolved, defaultTXT) {
-				p.CatalogPath = defaultJSON
-			} else {
-				p.CatalogPath = filepath.Join(filepath.Dir(resolved), "catalog.json")
-			}
+			p.CatalogPath = config.LegacyCatalogPath(resolved, exeDir)
 		}
 	}
 
